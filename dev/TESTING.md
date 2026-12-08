@@ -486,8 +486,8 @@ Apply these checks to every test unless noted otherwise:
 
 **Expected:**
 - `upgrade-stellar-contracts` skill activates
-- Recommends `#[derive(Upgradeable)]` and implementing `UpgradeableInternal`
-- Describes the `_require_auth` method requirement
+- Implements the `Upgradeable` trait directly with `#[contractimpl]` and calls `upgradeable::upgrade()`
+- Guards `upgrade` with access control (e.g., `#[only_role]` or `#[only_owner]`)
 - Does NOT use a proxy pattern — explains Soroban's native upgrade model
 
 ### 7.2 Stellar upgrade with migration
@@ -498,7 +498,7 @@ Apply these checks to every test unless noted otherwise:
 **Expected:**
 - `upgrade-stellar-contracts` skill activates
 - Explains that the new implementation takes effect after the current invocation completes
-- Describes the `UpgradeableMigratable` derive macro and `UpgradeableMigratableInternal` trait
+- Adds a custom `migrate` function to the new version, guarded by access control and the schema version (no `Migratable` trait)
 - Describes the atomic `Upgrader` contract pattern for wrapping upgrade + migrate
 - References the `examples/` directory for full integration examples
 

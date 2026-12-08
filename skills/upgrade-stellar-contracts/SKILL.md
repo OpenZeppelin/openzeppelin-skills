@@ -1,6 +1,6 @@
 ---
 name: upgrade-stellar-contracts
-description: "Upgrade Stellar/Soroban smart contracts using OpenZeppelin's upgradeable module. Use when users need to: (1) make Soroban contracts upgradeable via native WASM replacement, (2) use Upgradeable or UpgradeableMigratable derive macros, (3) implement atomic upgrade-and-migrate patterns with an Upgrader contract, (4) ensure storage key compatibility across upgrades, or (5) test upgrade paths for Soroban contracts."
+description: "Upgrade Stellar/Soroban smart contracts using OpenZeppelin's upgradeable module. Use when users need to: (1) make Soroban contracts upgradeable via native WASM replacement, (2) implement the Upgradeable trait and storage migrations, (3) implement atomic upgrade-and-migrate patterns with an Upgrader contract, (4) ensure storage key compatibility across upgrades, or (5) test upgrade paths for Soroban contracts."
 license: AGPL-3.0-only
 metadata:
   author: OpenZeppelin
@@ -34,32 +34,81 @@ The new implementation only becomes effective **after the current invocation com
 
 ## Using the OpenZeppelin Upgradeable Module
 
-OpenZeppelin Stellar Soroban Contracts provides an `upgradeable` module in the `contract-utils` package with two main components:
+OpenZeppelin Stellar Soroban Contracts provides an `upgradeable` module in the `contract-utils` package with these components:
 
 | Component | Use when |
 |-----------|----------|
-| **`Upgradeable`** | Only the WASM binary needs to be updated — no storage migration required |
-| **`UpgradeableMigratable`** | The WASM binary and specific storage entries need to be modified during the upgrade |
+| **`Upgradeable`** trait | Exposing the `upgrade(e, new_wasm_hash, operator)` entry point on the contract |
+| **`UpgradeableClient`** | Calling `upgrade` on another contract (e.g., from an `Upgrader`, governance or multisig contract) |
+| **`upgrade()`** | Replacing the current contract's WASM inside your `upgrade` implementation |
+| **`get_schema_version()` / `set_schema_version()`** | Tracking the storage schema version, e.g., to stop a migration from running twice |
 
-The recommended way to use these is through derive macros: `#[derive(Upgradeable)]` and `#[derive(UpgradeableMigratable)]`. These macros handle the implementation of necessary functions and set the crate version from `Cargo.toml` as the binary version in WASM metadata, aligning with SEP-49 guidelines.
+Implement the `Upgradeable` trait directly with `#[contractimpl]` and call `upgradeable::upgrade()` inside it. There are no derive macros and no `Migratable` trait: the upgrade derive macros and their internal traits were removed in v0.7.0. If the project pins an older release, read the installed `stellar-contract-utils` source before generating code.
 
 ### Upgrade only
 
-Derive `Upgradeable` on the contract struct, then implement `UpgradeableInternal` with a single required method:
+Guard `upgrade` with an access control macro from `stellar-macros`. The `operator` parameter is the invoker of the upgrade and is the account checked by the macro:
 
-- `_require_auth(e: &Env, operator: &Address)` — verify the operator is authorized to perform the upgrade (e.g., check against a stored owner address)
+```rust
+use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, Symbol, Vec};
+use stellar_access::access_control::AccessControl;
+use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
+use stellar_macros::only_role;
 
-The `operator` parameter is the invoker of the upgrade function and can be used for role-based access control.
+#[contract]
+pub struct MyContract;
+
+#[contractimpl]
+impl Upgradeable for MyContract {
+    #[only_role(operator, "manager")]
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, operator: Address) {
+        upgradeable::upgrade(e, &new_wasm_hash);
+    }
+}
+
+#[contractimpl(contracttrait)]
+impl AccessControl for MyContract {}
+```
+
+`#[only_role]` checks the role and calls `operator.require_auth()`. With `Ownable` instead of `AccessControl`, use `#[only_owner]`, which requires the stored owner's authorization.
 
 ### Upgrade and migrate
 
-Derive `UpgradeableMigratable` on the contract struct, then implement `UpgradeableMigratableInternal` with:
+Migration is deliberately not standardized into a trait. Add your own `migrate` function to the **new** version of the contract, with its own access control, and use the schema version to guard against double invocation. The old type must still be defined in the new code so the stored data can be read:
 
-- An associated `MigrationData` type defining the data passed to the migration function
-- `_require_auth(e, operator)` — same authorization check as above
-- `_migrate(e: &Env, data: &Self::MigrationData)` — perform storage modifications using the provided migration data
+```rust
+use soroban_sdk::{contractimpl, contracttype, symbol_short, Address, Env, Symbol};
+use stellar_contract_utils::upgradeable;
+use stellar_macros::only_role;
 
-The derive macro ensures that migration can only be invoked **after** a successful upgrade, preventing state inconsistencies and storage corruption.
+#[contracttype]
+pub struct ConfigV1 {
+    pub rate: u32,
+}
+
+#[contracttype]
+pub struct Config {
+    pub rate: u32,
+    pub active: bool,
+}
+
+const CONFIG_KEY: Symbol = symbol_short!("CONFIG");
+
+#[contractimpl]
+impl MyContract {
+    #[only_role(operator, "migrator")]
+    pub fn migrate(e: &Env, operator: Address) {
+        assert!(upgradeable::get_schema_version(e) < 2, "already migrated");
+
+        let old: ConfigV1 = e.storage().instance().get(&CONFIG_KEY).unwrap();
+        e.storage().instance().set(&CONFIG_KEY, &Config { rate: old.rate, active: true });
+
+        upgradeable::set_schema_version(e, 2);
+    }
+}
+```
+
+This eager pattern fits bounded data such as config in instance storage. For unbounded persistent data (balances, per-user entries), migrate **lazily**: store a version marker next to each entry and convert old entries on first read, writing them back in the new format. Adding a new field as an `Option` avoids a migration, because since `soroban-sdk` 28 a missing field reads as `None`. Until `migrate` runs, the new code reads old-format data, so prefer the atomic pattern below.
 
 ### Atomic upgrade and migration
 
@@ -67,41 +116,43 @@ Because the new implementation only takes effect after the current invocation co
 
 ```rust
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, BytesN, Env, Val};
+use stellar_access::ownable;
 use stellar_contract_utils::upgradeable::UpgradeableClient;
+use stellar_macros::only_owner;
 
 #[contract]
 pub struct Upgrader;
 
 #[contractimpl]
 impl Upgrader {
+    pub fn __constructor(e: &Env, owner: Address) {
+        ownable::set_owner(e, &owner);
+    }
+
+    #[only_owner]
     pub fn upgrade_and_migrate(
-        env: Env,
+        e: &Env,
         contract_address: Address,
         operator: Address,
         wasm_hash: BytesN<32>,
         migration_data: soroban_sdk::Vec<Val>,
     ) {
-        operator.require_auth();
-        let contract_client = UpgradeableClient::new(&env, &contract_address);
+        let contract_client = UpgradeableClient::new(e, &contract_address);
         contract_client.upgrade(&wasm_hash, &operator);
-        env.invoke_contract::<()>(
-            &contract_address,
-            &symbol_short!("migrate"),
-            migration_data,
-        );
+        e.invoke_contract::<()>(&contract_address, &symbol_short!("migrate"), migration_data);
     }
 }
 ```
 
-Guard `upgrade_and_migrate` with proper access control (e.g., `Ownable` from the `access` package with `#[only_owner]`).
+`#[only_owner]` (with `Ownable` from the `access` package) guards `upgrade_and_migrate`. The target contract still runs its own checks: `upgrade` checks `operator`, and `migrate` checks the account passed in `migration_data`.
 
 If a rollback is required, the contract can be upgraded to a newer version where rollback-specific logic is defined and performed as a migration.
 
-> **Examples:** See the `examples/` directory of the [stellar-contracts repository](https://github.com/OpenZeppelin/stellar-contracts) for full working integration examples of both `Upgradeable` and `UpgradeableMigratable`, including the `Upgrader` pattern.
+> **Examples:** See `examples/upgradeable/` in the [stellar-contracts repository](https://github.com/OpenZeppelin/stellar-contracts) for full working examples: `v1`/`v2` (eager migration), `lazy-v1`/`lazy-v2` (lazy migration) and `upgrader` (atomic upgrade and migrate). The [upgradeable docs](https://docs.openzeppelin.com/stellar-contracts/utils/upgradeable) describe the migration patterns.
 
 ## Access Control
 
-The `upgradeable` module deliberately does **not** embed access control itself. You must define authorization in the `_require_auth` method of `UpgradeableInternal` or `UpgradeableMigratableInternal`. Forgetting this allows anyone to replace your contract's code.
+The `upgradeable` module deliberately does **not** embed access control itself. You must enforce authorization inside your `upgrade` implementation (and any `migrate` function), e.g., with `#[only_role]` or `#[only_owner]`. Forgetting this allows anyone to replace your contract's code.
 
 Common access control options:
 - **Ownable** — single owner, simplest pattern (available in the `access` package)
@@ -129,7 +180,7 @@ When replacing the WASM binary, existing storage is reinterpreted by the new cod
 
 ### Version tracking
 
-The derive macros automatically extract the crate version from `Cargo.toml` and embed it as the binary version in the WASM metadata, following SEP-49. This enables on-chain version tracking and can be used to coordinate upgrade paths.
+The `upgradeable` module does **not** embed a binary version in the WASM metadata. To follow SEP-49, add it yourself with `soroban_sdk::contractmeta!(key = "binver", val = "2.0.0");` and keep it in sync with the crate version. Track the storage layout separately with `set_schema_version()` / `get_schema_version()`, which store a `u32` in instance storage.
 
 ### Testing upgrade paths
 
@@ -142,4 +193,4 @@ Before upgrading a production contract:
 - [ ] **Check that V2 includes an upgrade mechanism** — otherwise upgradeability is permanently lost
 - [ ] **Verify storage key compatibility** — ensure no removals, renames, or type changes to existing keys
 - [ ] **Test atomic upgrade-and-migrate** using the `Upgrader` pattern if migration is needed
-- [ ] **Manual review** — there is no automated storage compatibility validation for Soroban; use the derive macros for safe upgrade scaffolding and rely on testnet testing
+- [ ] **Manual review** — there is no automated storage compatibility validation for Soroban; guard `upgrade` and `migrate` with access control, use the schema version against repeated migrations, and rely on testnet testing
